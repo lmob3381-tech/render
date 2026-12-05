@@ -1,0 +1,144 @@
+name: KapKut Cloud Render
+
+on:
+  workflow_dispatch:
+    inputs:
+      job_id:
+        description: 'KapKut Job ID'
+        required: true
+
+jobs:
+  render:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Install Playwright Chromium & FFmpeg
+        run: |
+          npm init -y >/dev/null 2>&1
+          npm install --no-save playwright >/dev/null 2>&1
+          npx playwright install chromium >/dev/null 2>&1
+
+      - name: Extract Payload & Render Video
+        run: |
+          JOB_ID="${{ github.event.inputs.job_id }}"
+          mkdir -p /tmp/kk_work /tmp/kk_frames
+          unzip -o "jobs/$JOB_ID/payload.zip" -d /tmp/kk_work
+
+          cat << 'NODESCRIPT' > /tmp/kk_runner.js
+          const fs = require('fs');
+          const path = require('path');
+          const { execFileSync } = require('child_process');
+          const { chromium } = require('playwright');
+
+          (async () => {
+            const workDir = '/tmp/kk_work';
+            const wsDir = path.join(workDir, 'workspace');
+            const framesDir = '/tmp/kk_frames';
+            const job = JSON.parse(fs.readFileSync(path.join(workDir, 'job.json'), 'utf8'));
+            const width = job.width || 720;
+            const height = job.height || 1280;
+            const fps = job.fps || 30;
+            const duration = job.durationSec || 12;
+            const totalFrames = Math.max(1, Math.round(duration * fps));
+            const entryPath = path.join(wsDir, job.entryFile || 'render.js');
+
+            const browser = await chromium.launch({ headless: true, args: ['--no-sandbox', '--allow-file-access-from-files'] });
+            const page = await browser.newPage({ viewport: { width, height } });
+
+            await page.exposeFunction('__nodeReadFile', (rel) => {
+              const cleaned = String(rel).replace(/^\.\//, '');
+              const p = path.resolve(wsDir, cleaned);
+              return fs.existsSync(p) && fs.statSync(p).isFile() ? fs.readFileSync(p, 'utf8') : '';
+            });
+            await page.exposeFunction('__nodeReadBase64', (rel) => {
+              const cleaned = String(rel).replace(/^\.\//, '');
+              const p = path.resolve(wsDir, cleaned);
+              return fs.existsSync(p) && fs.statSync(p).isFile() ? fs.readFileSync(p).toString('base64') : '';
+            });
+            await page.exposeFunction('__nodeExists', (rel) => {
+              const cleaned = String(rel).replace(/^\.\//, '');
+              return fs.existsSync(path.resolve(wsDir, cleaned));
+            });
+
+            await page.addInitScript(() => {
+              window.KapKutBridge = {
+                onLog: () => {},
+                onFpsUpdate: () => {},
+                onTimeUpdate: () => {},
+                onPlaybackLooped: () => {},
+                onExportReady: () => { window.__exportReadyFlag = true; },
+                onExportFrameReady: (idx, b64) => { window.__lastFrame = { idx, b64 }; },
+                onExportFrameError: (idx, err) => { window.__lastFrameErr = err; },
+                getWorkspacePath: () => '.',
+                fileExists: () => false,
+                readFile: () => '',
+                readFileBase64: () => '',
+                listDir: () => '[]'
+              };
+            });
+
+            await page.goto('file://' + path.join(workDir, 'kapkut_player.html'));
+            const fileUrl = 'file://' + entryPath;
+            const stat = fs.statSync(entryPath);
+            if (stat.size > 80000) {
+              await page.evaluate(([u, w, h, d, f]) => window.kapkutLoadFromFile(u, w, h, d, f), [fileUrl, width, height, duration, fps]);
+            } else {
+              const code = fs.readFileSync(entryPath, 'utf8');
+              await page.evaluate(([c, w, h, d, f]) => window.kapkutLoadCode(c, w, h, d, f), [code, width, height, duration, fps]);
+            }
+            await page.waitForTimeout(800);
+
+            await page.evaluate(([w, h, d, f]) => {
+              window.__exportReadyFlag = false;
+              window.kapkutBeginExport(w, h, d, f);
+            }, [width, height, duration, fps]);
+            await page.waitForFunction(() => window.__exportReadyFlag === true, { timeout: 15000 });
+
+            for (let i = 0; i < totalFrames; i++) {
+              const t = i / fps;
+              const b64 = await page.evaluate(([idx, timeSec]) => {
+                window.__lastFrame = null;
+                window.__lastFrameErr = null;
+                window.kapkutCaptureFrame(idx, timeSec, 0.94);
+                if (window.__lastFrameErr) throw new Error(window.__lastFrameErr);
+                return window.__lastFrame ? window.__lastFrame.b64 : '';
+              }, [i, t]);
+              if (!b64) throw new Error('Empty frame ' + i);
+              const outName = path.join(framesDir, 'frame_' + String(i + 1).padStart(6, '0') + '.jpg');
+              fs.writeFileSync(outName, Buffer.from(b64, 'base64'));
+            }
+            await browser.close();
+
+            const ffArgs = ['-y', '-framerate', String(fps), '-i', path.join(framesDir, 'frame_%06d.jpg')];
+            const audioPath = job.audioFile ? path.join(workDir, job.audioFile) : null;
+            if (audioPath && fs.existsSync(audioPath)) {
+              ffArgs.push('-i', audioPath);
+            }
+            ffArgs.push(
+              '-vf', `scale=${width}:${height},format=yuv420p`,
+              '-c:v', 'libx264', '-preset', 'fast', '-b:v', `${job.bitrateMbps || 8}M`,
+              '-r', String(fps), '-pix_fmt', 'yuv420p'
+            );
+            if (audioPath && fs.existsSync(audioPath)) {
+              ffArgs.push('-c:a', 'aac', '-b:a', '192k', '-shortest');
+            } else {
+              ffArgs.push('-an');
+            }
+            ffArgs.push('-movflags', '+faststart', '/tmp/output.mp4');
+            execFileSync('ffmpeg', ffArgs, { stdio: 'inherit' });
+          })();
+          NODESCRIPT
+
+          node /tmp/kk_runner.js
+
+      - name: Upload Rendered MP4
+        uses: actions/upload-artifact@v4
+        with:
+          name: kapkut-render-${{ github.event.inputs.job_id }}
+          path: /tmp/output.mp4
+          if-no-files-found: error
