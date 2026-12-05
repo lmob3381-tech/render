@@ -29,7 +29,7 @@ jobs:
           mkdir -p /tmp/kk_work /tmp/kk_frames
           unzip -o "jobs/$JOB_ID/payload.zip" -d /tmp/kk_work
 
-          cat << 'NODESCRIPT' > /tmp/kk_runner.js
+          cat << 'NODESCRIPT' > ./kk_runner.js
           const fs = require('fs');
           const path = require('path');
           const { execFileSync } = require('child_process');
@@ -65,7 +65,27 @@ jobs:
               return fs.existsSync(path.resolve(wsDir, cleaned));
             });
 
-            await page.addInitScript(() => {
+            const wsTextMap = {};
+            const wsB64Map = {};
+            function walkWs(dir, prefix) {
+              if (!fs.existsSync(dir)) return;
+              for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+                const rel = prefix ? prefix + '/' + entry.name : entry.name;
+                const full = path.join(dir, entry.name);
+                if (entry.isDirectory()) walkWs(full, rel);
+                else if (fs.statSync(full).size < 4 * 1024 * 1024) {
+                  if (/\.(js|json|txt|css|html|svg|lrc)$/i.test(entry.name)) {
+                    wsTextMap[rel] = fs.readFileSync(full, 'utf8');
+                  } else if (/\.(png|jpg|jpeg|webp|gif)$/i.test(entry.name)) {
+                    wsB64Map[rel] = fs.readFileSync(full).toString('base64');
+                  }
+                }
+              }
+            }
+            walkWs(wsDir, '');
+
+            await page.addInitScript(([tMap, bMap]) => {
+              const norm = (p) => String(p || '').replace(/^\.\//, '').replace(/^\//, '');
               window.KapKutBridge = {
                 onLog: () => {},
                 onFpsUpdate: () => {},
@@ -75,12 +95,12 @@ jobs:
                 onExportFrameReady: (idx, b64) => { window.__lastFrame = { idx, b64 }; },
                 onExportFrameError: (idx, err) => { window.__lastFrameErr = err; },
                 getWorkspacePath: () => '.',
-                fileExists: () => false,
-                readFile: () => '',
-                readFileBase64: () => '',
+                fileExists: (p) => { const k = norm(p); return (k in tMap) || (k in bMap); },
+                readFile: (p) => tMap[norm(p)] || '',
+                readFileBase64: (p) => bMap[norm(p)] || '',
                 listDir: () => '[]'
               };
-            });
+            }, [wsTextMap, wsB64Map]);
 
             await page.goto('file://' + path.join(workDir, 'kapkut_player.html'));
             const fileUrl = 'file://' + entryPath;
@@ -134,7 +154,7 @@ jobs:
           })();
           NODESCRIPT
 
-          node /tmp/kk_runner.js
+          node ./kk_runner.js
 
       - name: Upload Rendered MP4
         uses: actions/upload-artifact@v4
