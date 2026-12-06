@@ -32,6 +32,7 @@ jobs:
 
           cat << 'NODESCRIPT' > ./kk_runner.js
           const fs = require('fs');
+          const http = require('http');
           const path = require('path');
           const { execFileSync } = require('child_process');
           const { chromium } = require('playwright');
@@ -48,7 +49,52 @@ jobs:
             const totalFrames = Math.max(1, Math.round(duration * fps));
             const entryPath = path.join(wsDir, job.entryFile || 'render.js');
 
-            const browser = await chromium.launch({ headless: true, args: ['--no-sandbox', '--allow-file-access-from-files'] });
+            // Local HTTP Range media server for fast, frame-accurate <video> clip seeking in assets/
+            const mimeMap = {
+              '.mp4': 'video/mp4', '.m4v': 'video/mp4', '.mov': 'video/quicktime',
+              '.webm': 'video/webm', '.mkv': 'video/x-matroska',
+              '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.webp': 'image/webp',
+              '.mp3': 'audio/mpeg', '.m4a': 'audio/mp4', '.wav': 'audio/wav'
+            };
+            const mediaServer = http.createServer((req, res) => {
+              try {
+                const reqPath = decodeURIComponent((req.url || '/').split('?')[0]).replace(/^\/+/, '');
+                const full = path.resolve(wsDir, reqPath);
+                if (!full.startsWith(path.resolve(wsDir)) || !fs.existsSync(full) || !fs.statSync(full).isFile()) {
+                  res.writeHead(404); res.end('Not found'); return;
+                }
+                const stat = fs.statSync(full);
+                const ext = path.extname(full).toLowerCase();
+                const ct = mimeMap[ext] || 'application/octet-stream';
+                const range = req.headers.range;
+                if (range) {
+                  const m = range.match(/bytes=(\d+)-(\d*)/);
+                  const start = m ? parseInt(m[1], 10) : 0;
+                  const end = (m && m[2]) ? Math.min(parseInt(m[2], 10), stat.size - 1) : stat.size - 1;
+                  res.writeHead(206, {
+                    'Content-Range': 'bytes ' + start + '-' + end + '/' + stat.size,
+                    'Accept-Ranges': 'bytes',
+                    'Content-Length': (end - start) + 1,
+                    'Content-Type': ct,
+                    'Access-Control-Allow-Origin': '*'
+                  });
+                  fs.createReadStream(full, { start, end }).pipe(res);
+                } else {
+                  res.writeHead(200, {
+                    'Content-Length': stat.size,
+                    'Content-Type': ct,
+                    'Accept-Ranges': 'bytes',
+                    'Access-Control-Allow-Origin': '*'
+                  });
+                  fs.createReadStream(full).pipe(res);
+                }
+              } catch (_) { res.writeHead(500); res.end(); }
+            });
+            await new Promise((r) => mediaServer.listen(0, '127.0.0.1', r));
+            const mediaPort = mediaServer.address().port;
+            const mediaBaseUrl = 'http://127.0.0.1:' + mediaPort;
+
+            const browser = await chromium.launch({ headless: true, args: ['--no-sandbox', '--allow-file-access-from-files', '--autoplay-policy=no-user-gesture-required'] });
             const page = await browser.newPage({ viewport: { width, height } });
 
             await page.exposeFunction('__nodeReadFile', (rel) => {
@@ -68,24 +114,28 @@ jobs:
 
             const wsTextMap = {};
             const wsB64Map = {};
+            const wsMediaFiles = {};
             function walkWs(dir, prefix) {
               if (!fs.existsSync(dir)) return;
               for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
                 const rel = prefix ? prefix + '/' + entry.name : entry.name;
                 const full = path.join(dir, entry.name);
                 if (entry.isDirectory()) walkWs(full, rel);
-                else if (fs.statSync(full).size < 4 * 1024 * 1024) {
-                  if (/\.(js|json|txt|css|html|svg|lrc)$/i.test(entry.name)) {
-                    wsTextMap[rel] = fs.readFileSync(full, 'utf8');
-                  } else if (/\.(png|jpg|jpeg|webp|gif)$/i.test(entry.name)) {
-                    wsB64Map[rel] = fs.readFileSync(full).toString('base64');
+                else {
+                  wsMediaFiles[rel] = true;
+                  if (fs.statSync(full).size < 4 * 1024 * 1024) {
+                    if (/\.(js|json|txt|css|html|svg|lrc)$/i.test(entry.name)) {
+                      wsTextMap[rel] = fs.readFileSync(full, 'utf8');
+                    } else if (/\.(png|jpg|jpeg|webp|gif)$/i.test(entry.name)) {
+                      wsB64Map[rel] = fs.readFileSync(full).toString('base64');
+                    }
                   }
                 }
               }
             }
             walkWs(wsDir, '');
 
-            await page.addInitScript(([tMap, bMap]) => {
+            await page.addInitScript(([tMap, bMap, mFiles, mBase]) => {
               const norm = (p) => String(p || '').replace(/^\.\//, '').replace(/^\//, '');
               window.KapKutBridge = {
                 onLog: () => {},
@@ -96,12 +146,13 @@ jobs:
                 onExportFrameReady: (idx, b64) => { window.__lastFrame = { idx, b64 }; },
                 onExportFrameError: (idx, err) => { window.__lastFrameErr = err; },
                 getWorkspacePath: () => '.',
-                fileExists: (p) => { const k = norm(p); return (k in tMap) || (k in bMap); },
+                fileExists: (p) => { const k = norm(p); return (k in tMap) || (k in bMap) || (k in mFiles); },
+                resolveFileUrl: (p) => { const k = norm(p); return (k in mFiles) ? (mBase + '/' + encodeURI(k)) : ''; },
                 readFile: (p) => tMap[norm(p)] || '',
                 readFileBase64: (p) => bMap[norm(p)] || '',
                 listDir: () => '[]'
               };
-            }, [wsTextMap, wsB64Map]);
+            }, [wsTextMap, wsB64Map, wsMediaFiles, mediaBaseUrl]);
 
             await page.goto('file://' + path.join(workDir, 'kapkut_player.html'));
             const fileUrl = 'file://' + entryPath;
@@ -122,18 +173,15 @@ jobs:
 
             for (let i = 0; i < totalFrames; i++) {
               const t = i / fps;
-              const b64 = await page.evaluate(([idx, timeSec]) => {
-                window.__lastFrame = null;
-                window.__lastFrameErr = null;
-                window.kapkutCaptureFrame(idx, timeSec, 0.94);
-                if (window.__lastFrameErr) throw new Error(window.__lastFrameErr);
-                return window.__lastFrame ? window.__lastFrame.b64 : '';
+              const b64 = await page.evaluate(async ([idx, timeSec]) => {
+                return await window.kapkutCaptureFrameAsync(idx, timeSec, 0.94);
               }, [i, t]);
               if (!b64) throw new Error('Empty frame ' + i);
               const outName = path.join(framesDir, 'frame_' + String(i + 1).padStart(6, '0') + '.jpg');
               fs.writeFileSync(outName, Buffer.from(b64, 'base64'));
             }
             await browser.close();
+            try { mediaServer.close(); } catch (_) {}
 
             const ffArgs = ['-y', '-framerate', String(fps), '-i', path.join(framesDir, 'frame_%06d.jpg')];
             const audioPath = job.audioFile ? path.join(workDir, job.audioFile) : null;
